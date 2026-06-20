@@ -135,23 +135,31 @@ next OUT instructions send DAT (textBank register, dataBank register, set via IO
 
 ---
 
-## I/O Protocol: Ports
+### I/O Ports: Context Switch Protocol
 
-### Context Switch Ports
+**Complete port reference:** See `2-CONTRACTS/port-definitions.md`
 
-| Port | Purpose | Parameters | Timing |
-|------|---------|-----------|--------|
-| 0x007B (CMD) | Announce text bank | Write any value | - |
-| 0x007C (DAT) | Send 2 bytes | text_low, text_hi | Deferred |
-| 0x00BB (CMD) | Announce both banks | Write any value | - |
-| 0x00BC (DAT) | Send 4 bytes | text_low, text_hi, data_low, data_hi | Deferred |
-| 0x00DB (CMD) | Announce data bank | Write any value | - |
-| 0x00DC (DAT) | Send 2 bytes | bank_low, bank_hi | Immediate |
+Zux uses three I/O port pairs to communicate banking changes:
 
-**Deferred:** Activation happens after RST 20h or before RETI  
-Thus, RST 20h pushes return in user's stack and RETI pops return from user's stack.
+1. **Text Bank Only** (RST 20h entry)
+    - Ports: SET_TEXT_BANK_CMD, 0SET_TEXT_BANK_DAT
+    - Used by: lib service routine from user process sys_call
+    - Timing: Activated when RST 20h executes
+    - See: `port-definitions.md#Text Bank Control`
 
-**Immediate:** Activation happens when second data byte is written
+2. **Both Banks** (RETI exit)
+    - Ports: SET_BOTH_BANKS_CMD, SET_BOTH_BANKS_DAT
+    - Used by: Kernel before RETI
+    - Timing: Activated when RETI executes
+    - See: `port-definitions.md#Both Banks Control`
+
+3. **Data Bank Immediate**
+    - Ports: SET_DATA_BANK_INM_CMD, SET_DATA_BANK_INM_DAT
+    - Used by: Kernel during safeguarding the user process context
+    - Timing: Activated immediately (no sync point)
+    - See: `port-definitions.md#Data Bank Control`
+
+For exact byte parameters, byte order, and implementation details, refer to `port-definitions.md`.
 
 ### Syscall Ports (Zux hypervisor)
 

@@ -93,11 +93,11 @@ Processes communicate banking changes via OUT instructions. The emulator interce
 
 ```asm
 ; In Zux user library routine
-ld      bc, 0x007B              ; SET_TEXT_BANKS_CMD
+ld      bc, SET_TEXT_BANK_CMD
 out     (c), a                  ; any value
-inc     c                       ; SET_TEXT_BANKS_DAT (0x007C)
-out     (c), textBank_low       ; byte 1
-out     (c), textBank_hi        ; byte 0
+inc     c                       ; SET_TEXT_BANK_DAT
+out     (c), 0                  ; byte 1
+out     (c), 0                  ; byte 0
 [Switch deferred]
 rst     0x20
 ```
@@ -108,7 +108,7 @@ rst     0x20
 - Return address is pushed to user bank's stack
 - PC jumps to 0x0020 (kernel code)
 
-**Why two steps:** Allows kernel to execute CALL instruction in user's data bank before switching to kernel data bank. Enables common context-save routine.
+**Why two steps:** Allows kernel to execute CALL instruction in user's data bank before switching to kernel data bank. Enables common context-save routine for all RST.
 
 **Step 2:** Kernel switches data bank
 
@@ -120,14 +120,15 @@ save:
 exx                             ; save all registers temporarily
 pop     hl                      ; pop ret_save
 ; [return to RST 20h still in user's data bank]
-ld      bc, SET_DATA_BANK_INM_CMD  ; 0x00DB
+ld      bc, SET_DATA_BANK_INM_CMD
 out     (c), a                  ; any value
-inc     c                       ; SET_DATA_BANK_INM_DAT (0x00DC)
+inc     c                       ; SET_DATA_BANK_INM_DAT
 out     (c), 0                  ; bank 0 (kernel) low byte
 out     (c), 0                  ; bank 0 (kernel) high byte
-; [now kernel's data bank is switched]
+; [now kernel's data bank is switched and set its own Stack]
 ld      (ret_save), hl          ; save hl
 ; [now kernel can access to its own structs]
+exx
 ; [save user's registers in proc[]]
 ld      hl, (ret_save)
 jp      (hl) ; kernel proceeds with syscall handling
@@ -140,20 +141,63 @@ NOTE: out (c), 0 is a undocumented instruction
 - Subsequent peekData() calls use new bank
 - No synchronization point needed (applies immediately)
 
-### Port Semantics
+### Port Definitions
 
-| Port | Name | Direction | Parameters | Timing | Code Location |
-|------|------|-----------|-----------|--------|---|
-| 0x007B | SET_TEXT_BANK_CMD | OUT | Cmd signal | - | [CODE_SAMPLE: IOManagementUnit.java - SET_TEXT_BANK_CMD] |
-| 0x007C | SET_TEXT_BANK_DAT | OUT | 2 bytes (text_low, text_hi) | Deferred to RST 20h | [CODE_SAMPLE: IOManagementUnit.java - SET_TEXT_BANK_DAT] |
-| 0x00BB | SET_BOTH_BANKS_CMD | OUT | Cmd signal | - | [CODE_SAMPLE: IOManagementUnit.java - SET_BOTH_BANKS_CMD] |
-| 0x00BC | SET_BOTH_BANKS_DAT | OUT | 4 bytes (text_low, text_hi, data_low, data_hi) | Deferred to RETI | [CODE_SAMPLE: IOManagementUnit.java - SET_BOTH_BANKS_DAT] |
-| 0x00DB | SET_DATA_BANK_INM_CMD | OUT | Cmd signal | - | [CODE_SAMPLE: IOManagementUnit.java - SET_DATA_BANK_INM_CMD] |
-| 0x00DC | SET_DATA_BANK_INM_DAT | OUT | 2 bytes (bank_low, bank_hi) | Immediate | [CODE_SAMPLE: IOManagementUnit.java - SET_DATA_BANK_INM_DAT] |
+**Canonical Reference:** See `2-CONTRACTS/port-definitions.md` for complete port specifications including:
+- Two port numbers are used
+- Byte parameters and byte order
+- Timing semantics (Deferred-RST, Deferred-RETI, Immediate)
+- ASM usage patterns
+- Implementation links
 
-**Deferred vs Immediate:**
-- **Deferred:** Bank change queued, applied when RST 20h/RETI is executed
-- **Immediate:** Bank change applied when second byte is written
+This section describes the emulator's behavior in response to each port write.
+
+#### Text Bank
+
+When user process writes to `SET_TEXT_BANK_DAT`:
+1. Emulator queues the 16-bit text bank value
+2. No immediate activation
+3. When RST 20h executes:
+  - Emulator activates the queued textBank
+  - RST 20h pushes return address to (current) dataBank's stack
+  - PC jumps to 0x0020
+
+**Why deferred?** Allows RST 20h handler to run in kernel code (bank 0) while user's data remains accessible for context save.
+
+See: `port-definitions.md#Text Bank Control`
+
+[CODE_SAMPLE: Z80Emulator - IOManagementUnit.java - do_set_text_bank() method]
+[CODE_SAMPLE: Z80Emulator - Z80.java - RST 20h handler - textBank activation]
+
+#### Both Banks
+
+When kernel writes to `SET_BOTH_BANKS_DAT`:
+1. Emulator queues both textBank and dataBank values
+2. No immediate activation
+3. When RETI executes:
+  - Emulator activates queued banks (text and data)
+  - RETI pops return address from (now-correct) dataBank's stack
+  - PC jumps to return address
+
+**Why deferred?** Ensures return address is popped from the correct (next process's) bank.
+
+See: `port-definitions.md#Both Banks Control`
+
+[CODE_SAMPLE: Z80Emulator - IOManagementUnit.java - do_set_both_banks() method]
+[CODE_SAMPLE: Z80Emulator - Z80.java - RETI handler - bank activation]
+
+#### Data Bank Immediate (0x00DC)
+
+When kernel writes to `SET_DATA_BANK_INM_DAT` (0x00DC):
+1. Emulator immediately updates dataBank register
+2. Next peekData() call uses new bank
+3. No synchronization point needed
+
+**Why immediate?** Kernel needs to access its own data (bank 0) as soon as possible after RST 20h entry, without waiting for sync point.
+
+See: `port-definitions.md#Data Bank Control`
+
+[CODE_SAMPLE: Z80Emulator - IOManagementUnit.java - do_set_data_bank() method]
 
 ---
 

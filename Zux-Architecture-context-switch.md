@@ -55,12 +55,12 @@ User process announces kernel's bank **before** trap:
 ```asm
 ; User process (bank A)
 ; Announce next bank
-ld      bc, SET_TEXT_BANK_CMD  ; 0x007B
+ld      bc, SET_TEXT_BANK_CMD
 out     (c), a                  ; Write any value to signal command
-inc     c                       ; Now bc = 0x007C (data port)
-; Send 2 bytes: kernel's text_bank_low and text_bank_hi
-out     (c), 0                  ; Next text bank = 0 (low)
-out     (c), 0                  ; Next text bank = 0 (high)
+inc     c                       ; Now bc = SET_TEXT_BANK_CMD
+; Send 2 bytes: kernel's text_bank_low and text_bank_hi are always 0
+out     (c), 0
+out     (c), 0
 ; [Deferred]
 ; Now issue trap
 RST     20h                     ; ← Emulator intercepts
@@ -78,7 +78,7 @@ RST     20h                     ; ← Emulator intercepts
 - Stack is still in bank A (return address pushed there)
 - Kernel can execute code in bank 0, data in bank A
 
-### Step 2: Context Save (in kernel)
+### Step 2: Context Save (in kernel) (simplificated sample)
 
 Kernel is now running bank 0 code, bank A data:
 
@@ -107,11 +107,14 @@ rst_20:
     
     ; Now dataBank = 0; can save context in proc[] (bank 0)
     ld      hl, (_proc_ptr)  ; proc_ptr points to proc[A] in bank 0
+    ld      sp, hl
+    exx
     ; [save all registers to proc[A] in bank 0]
+    push    ...
     
     ; At this point:
     ; - proc[A] contains full state of process A
-    ; - ret_save contains original return address
+    ; - ret_save contains original return address to sys_call
     ; - proc_ptr points to proc[A]
     ; - set kernel's Stack
     ld      hl, (ret_save)
