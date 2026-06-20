@@ -50,27 +50,24 @@ Z80 RETI only pops 16 bits. The question is: **Which bank is the return address 
 
 ### Step 1: Trap Entry (RST 20h)
 
-User process announces next bank **before** trap:
+User process announces kernel's bank **before** trap:
 
 ```asm
 ; User process (bank A)
 ; Announce next bank
-ld      bc, SET_BOTH_BANKS_CMD  ; 0x00BB
+ld      bc, SET_TEXT_BANK_CMD  ; 0x007B
 out     (c), a                  ; Write any value to signal command
-inc     c                        ; Now bc = 0x00BC (data port)
-
-; Send 4 bytes: text_bank_low, text_bank_hi, data_bank_low, data_bank_hi
+inc     c                       ; Now bc = 0x007C (data port)
+; Send 2 bytes: kernel's text_bank_low and text_bank_hi
 out     (c), 0                  ; Next text bank = 0 (low)
 out     (c), 0                  ; Next text bank = 0 (high)
-out     (c), nextBank_low       ; Next data bank = procB (low)
-out     (c), nextBank_high      ; Next data bank = procB (high)
-
+; [Deferred]
 ; Now issue trap
 RST     20h                     ; ← Emulator intercepts
 ```
 
 **Emulator behavior at RST 20h:**
-1. Acknowledge RST 20h (push return address to stack)
+1. Acknowledge RST 20h (push return address to user's stack)
 2. **Activate textBank = 0** (kernel code)
 3. **Keep dataBank = A** (user's bank) — NOT changed yet!
 4. Push return address to **A's stack** (because dataBank still = A)
@@ -87,6 +84,11 @@ Kernel is now running bank 0 code, bank A data:
 
 ```asm
 ; Kernel code (bank 0), data (bank A)
+rst_20:
+    call save   ; A's context
+    [process sys_call here]
+    jp restart
+    
 .save:
     exx                 ; Save all registers temporarily
 
@@ -99,7 +101,7 @@ Kernel is now running bank 0 code, bank A data:
     ; Now switch data bank to kernel
     ld      bc, SET_DATA_BANK_INM_CMD  ; 0x00DB
     out     (c), a                     ; Signal command
-    inc     c                           ; Now bc = 0x00DC
+    inc     c                          ; Now bc = 0x00DC
     out     (c), 0                     ; Bank 0 low
     out     (c), 0                     ; Bank 0 high
     
@@ -111,16 +113,19 @@ Kernel is now running bank 0 code, bank A data:
     ; - proc[A] contains full state of process A
     ; - ret_save contains original return address
     ; - proc_ptr points to proc[A]
+    ; - set kernel's Stack
+    ld      hl, (ret_save)
+    jp      (hl)
 ```
 
 **Why two data bank switches?**
 
-1. **After RST 20h:** dataBank is still A. Kernel code can CALL a save routine in bank A's data.
-2. **After first OUT (SET_DATA_BANK_INM):** dataBank becomes 0. Kernel can save to proc[] in bank 0.
+1. **After RST 20h:** dataBank is still A. Kernel code can CALL a save routine which pushes return in bank A's data. It's the only safe place until kernel can set its own stack
+2. **After second OUT (SET_DATA_BANK_INM_DAT):** dataBank becomes 0. Kernel can save to proc[] in bank 0.
 
 This is the elegance: the first OUT happens while still in bank A, allowing CALL save to work.
 
-### Step 3: Syscall Handling (in kernel)
+### Step 3: Syscall Handling (in kernel) (simplificated sample)
 
 Kernel now handles the syscall:
 
@@ -140,15 +145,14 @@ Kernel now handles the syscall:
     pop     hl
     pop     ix
     pop     iy
-    exx
     
     ; Now announce B as next process
     ld      bc, SET_BOTH_BANKS_CMD  ; 0x00BB
     out     (c), a
     inc     c                        ; 0x00BC
-    out     (c), textB_low
+    out     (c), textB_low           ; p_map[T].mem_phys
     out     (c), textB_high
-    out     (c), dataB_low
+    out     (c), dataB_low           ; p_map[D].mem_phys
     out     (c), dataB_high
     
     ; RETI pops return address from B's stack
@@ -164,7 +168,7 @@ Kernel now handles the syscall:
 4. Set PC to return address (in bank B)
 
 **Result:**
-- textBank = 0 (kernel), immediately overridden
+- textBank = 0 (kernel), immediately overridden by B's textBank
 - dataBank = B (process B), matches the stack being popped
 - Return address is popped from B's stack
 - Process B resumes at saved return address
@@ -195,14 +199,14 @@ Port 0x00BB: SET_BOTH_BANKS_CMD
   OUT (0x00BB), any_value    ; Signals "accept 4 bytes"
 
 Port 0x00BC: SET_BOTH_BANKS_DAT
-  OUT (0x00BC), byte0        ; textBank low
-  OUT (0x00BC), byte1        ; textBank high
-  OUT (0x00BC), byte2        ; dataBank low
-  OUT (0x00BC), byte3        ; dataBank high
+  OUT (0x00BC), byte3        ; textBank low
+  OUT (0x00BC), byte2        ; textBank high
+  OUT (0x00BC), byte1        ; dataBank low
+  OUT (0x00BC), byte0        ; dataBank high
   
-After byte3:
+After byte0:
   - Data queued in emulator
-  - Activation deferred: happens at next RST 20h or RETI
+  - Activation deferred: happens at next RETI
 ```
 
 **Why deferred?** Allows kernel to prepare B's state before switch. Switch happens when RETI is executed, which is the safest synchronization point.
@@ -214,15 +218,15 @@ Port 0x00DB: SET_DATA_BANK_INM_CMD
   OUT (0x00DB), any_value    ; Signals "accept 2 bytes"
 
 Port 0x00DC: SET_DATA_BANK_INM_DAT
-  OUT (0x00DC), byte0        ; dataBank low
-  OUT (0x00DC), byte1        ; dataBank high
+  OUT (0x00DC), byte1        ; dataBank low
+  OUT (0x00DC), byte0        ; dataBank high
   
-After byte1:
+After byte0:
   - dataBank register updated immediately
   - Next peekData() uses new bank
 ```
 
-**Why immediate?** Kernel needs to access its own data (bank 0) while still in text bank 0, code. Can't wait for synchronization point.
+**Why immediate?** Kernel needs to access its own data (bank 0) as soon as possible in order to save calleer's context in kernel's structures. Can't wait for synchronization point.
 
 ---
 
@@ -230,39 +234,38 @@ After byte1:
 
 ```
 User Process (Bank A)
-  OUT (SET_BOTH_BANKS_CMD), any
-  OUT (SET_BOTH_BANKS_DAT), 0, 0, nextBank_L, nextBank_H
+  OUT (SET_TEXT_BANK_CMD), any
+  OUT (SET_TEXT_BANK_DAT), 0, 0
   RST 20h ───────────┬────────────────────────────┐
                      │                            │
                      ▼                            │
-           [Emulator: catch RST]              │
-           [textBank = 0]                     │
-           [dataBank = A still]               │
-           [Push retaddr to A's stack]        │
-           [PC = 0x0020]                      │
+           [Emulator: catch RST]                  │
+           [textBank = 0]                         │
+           [dataBank = A still]                   │
+           [Push retaddr to A's stack]            │
+           [PC = 0x0020]                          │
                      │                            │
                      ▼                            │
-           Kernel Text (Bank 0), Data (A)     │
-           exx                                 │
-           pop hl (from A's stack)             │
-           OUT (SET_DATA_BANK_INM_CMD), any   │
-           OUT (SET_DATA_BANK_INM_DAT), 0, 0 │
+           Kernel Text (Bank 0), Data (A)         │
+           exx                                    │
+           pop hl (ret to save from A's stack)    │
+           OUT (SET_DATA_BANK_INM_CMD), any       │
+           OUT (SET_DATA_BANK_INM_DAT), 0, 0      │
                      │                            │
                      ▼                            │
-           [Emulator: update dataBank = 0]    │
+           [Emulator: update dataBank = 0]        │
                      │                            │
                      ▼                            │
-           Kernel Text (Bank 0), Data (Bank 0)│
-           CALL .save                          │
-           [save proc[A] in bank 0]            │
-           [...syscall handling...]            │
-           [restore proc[B] from bank 0]       │
-           OUT (SET_BOTH_BANKS_CMD), any      │
-           OUT (SET_BOTH_BANKS_DAT), 0, 0, B, B
+           Kernel Text (Bank 0), Data (Bank 0)    │
+           [save proc[A] in bank 0]               │
+           [...syscall handling...]               │
+           [restore proc[B] from bank 0]          │
+           OUT (SET_BOTH_BANKS_CMD), any          │
+           OUT (SET_BOTH_BANKS_DAT), textB, dataB │
                      │                            │
                      ▼                            │
-           [Bank change queued]                │
-           RETI ──────────┬──────────────────┘
+           [Bank change queued]                   │
+           RETI ──────────┬───────────────────────┘
                      │
                      ▼
            [Emulator: catch RETI]
@@ -282,7 +285,7 @@ User Process (Bank A)
 
 The emulator **starts** the bank switch at RST 20h (text bank only), completes it at RETI.
 
-**Why two-step?** Allows kernel to execute CALL .save while still in user's data bank.
+**Why two-step?** Allows kernel to execute CALL save while still in user's data bank.
 
 ### 2. Return Address Is In The Stack
 
@@ -337,7 +340,7 @@ KERNEL CODE:
   POP hl (from kernel's stack???)
 ```
 
-**Problem:** Can't CALL .save in A's data bank; would need to inline save code.
+**Problem:** Can't CALL save in A's data bank; would need to inline save code.
 
 ### Alternative 2: Hardware Bank Register (Real Z80 Computer)
 
@@ -370,7 +373,7 @@ RETI
 **Pros:** Simpler (no immediate port), more efficient (no CALL overhead)
 **Cons:** Larger code footprint, less flexible
 
-**Status:** Not used; CALL .save is cleaner.
+**Status:** Not used; CALL save is cleaner.
 
 ---
 

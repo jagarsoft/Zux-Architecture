@@ -88,8 +88,8 @@ Each process lives in one 64K bank. Banking is controlled by two registers:
 
 ```
 Bank 0:   Kernel + MM (combined, 64 KB)
-Bank 1:   FS (File System)
-Bank 2:   Init (Init process)
+Bank 1:   FS (File System) + Init (Init process) (combined, 64 KB)
+Bank 2:   RAM disk (root device, 64 KB)
 Bank 3+:  User processes
 ```
 
@@ -110,7 +110,7 @@ Banking is NOT controlled by a privileged instruction (Z80 has none). Instead:
 
 ### i8088
 ```
-Registers: CS, DS, ES, SS (4 segment registers)
+Registers: CS, DS, ES, SS (4 segment registers but Minix only uses 2:CS & DS=ES=SS)
 Effective address: (segment_value << 4) + offset
 Physical space: 20-bit (1 MB)
 Example: CS=0x1000, IP=0x0100 → physical address = (0x1000 << 4) + 0x0100 = 0x10100
@@ -124,11 +124,11 @@ Physical space: 32-bit (4 GB, if system allows)
 Example: textBank=1, PC=0x0100 → physical address = (1 * 0x10000) + 0x0100 = 0x10100
 ```
 
-**Key difference:** i8088 has 4 segments; Z80 has 2 (code + data). But the principle is identical.
+**Key difference:** i8088 has 4 segments; Z80 has 2 (code & data). But the principle is identical.
 
 ---
 
-## Implementation: Computer.java
+## Implementation: Computer.java (simplificated sample)
 
 ```java
 public class Computer {
@@ -186,7 +186,7 @@ void addMemory(int base, Memory memory) {
 **When bankingOn=true (Zux):**
 - peekText(addr) uses textBank to select bank
 - peekData(addr) uses dataBank to select bank
-- Memory size must be 64K
+- Memory size **must** be 64K
 
 ---
 
@@ -195,10 +195,10 @@ void addMemory(int base, Memory memory) {
 Each 64K bank contains:
 
 ```
-0x0000 - 0x07FF:  Code (program instructions)
-0x0800 - 0x3FFF:  Initialized data (global variables)
-0x4000 - 0xF000:  BSS (uninitialized data, heap)
-0xF000 - 0xFFFF:  Stack (grows downward)
+Code (program instructions):         (e.g. 0x0000 - 0x07FF)
+Initialized data (global variables): (e.g. 0x0800 - 0x3FFF)
+BSS (uninitialized data, heap):      (e.g. 0x4000 - 0xF000)
+Stack (grows downward):              (e.g. 0xF000 - 0xFFFF)
 ```
 
 **Constraints:**
@@ -213,9 +213,9 @@ Each 64K bank contains:
 Each bank is isolated:
 - Process in bank 3 **cannot** directly access bank 4's memory
 - If process needs another's data, kernel must mediate (PHYS_COPY syscall)
-- Kernel can access any bank (controls textBank and dataBank)
+- The kernel also cannot access just any bank. It needs the emulator's mediation.
 
-**Protection:** Not cryptographic; just isolation via bank switching. Rogue kernel can access any bank, but kernel is trusted.
+**Protection:** Not cryptographic; just isolation via bank switching. Rogue kernel can, potentially, access any bank, but kernel is trusted.
 
 ---
 
@@ -225,7 +225,7 @@ When switching from process A (bank 3) to process B (bank 4):
 
 ```
 1. Kernel (bank 0, data 0) saves process A's state in proc[A]
-2. Kernel writes OUT 0x00BB/0x00BC with (text=4, data=4)
+2. Kernel writes OUT SET_BOTH_BANKS_CMD/DAT with (text=4, data=4)
 3. Kernel executes RETI
 4. Emulator: activates textBank=4, dataBank=4
 5. Z80: pop return address from bank 4's stack
@@ -241,32 +241,36 @@ When switching from process A (bank 3) to process B (bank 4):
 ### Limitation: No Sub-Bank Paging
 
 If a process needs > 64K memory:
-- Could allocate multiple non-contiguous banks
-- Would require virtual address translation within process
-- Minix doesn't do this; neither will Zux (yet)
+- No. It's a physical limitation that emulator honors
+- Minix doesn't do this; neither will Zux
+- At most, you can compile the process with I+D separated
 
-**Consequence:** Processes are limited to 64 KB. For user processes, this is acceptable. For kernel, kernel+MM fit in bank 0 with room to spare.
+**Consequence:** Processes are limited to 64 KB per bank. For user processes, this is acceptable. For kernel, kernel+MM fit in bank 0 with room to spare.
 
 ### Open: Multi-Bank Syscalls
 
 What if syscall needs to copy memory between two user process banks?
 
-**Current approach:** Kernel (bank 0) mediates:
-1. Kernel sets dataBank = source_bank
-2. Reads data
-3. Sets dataBank = dest_bank
-4. Writes data
-5. Restores dataBank = 0
+**Current approach:** This is a every day uses case, e.g. message passing, buffer reading/writing, ...
+1. User's code uses sys_call to MM/FS than package messages to Kernel
+2. Kernel call to phys_copy routine to move data
+3. phys_copy send OUTs to inform hypervisor
+4. Hypervisor moves data direct bak-to-bank
 
-**Better approach:** Direct bank-to-bank PHYS_COPY via hypervisor (TODO)
 
 ### Open: Separate I+D Segments
 
-Currently, code and data share the same bank. Zux could support:
+Currently, code and data share the same bank. Zux could support (maximalist):
 - textBank = bank 0 (kernel code)
-- dataBank = bank 0 (kernel data)
-- textBank = bank 4 (process code)
-- dataBank = bank 5 (process data) ← different!
+- dataBank = bank 1 (kernel data)
+- textBank = bank 2 (MM code)
+- dataBank = bank 3 (MM data)
+- textBank = bank 4 (FS code)
+- dataBank = bank 5 (FS data)
+- textBank = bank 6 (Init code)
+- dataBank = bank 7 (Init data)
+- dataBank = bank 8 (RAM device)
+- bank 9+ User processes (64 KB each)
 
 **Requires:**
 - Z88DK linker support (separate segments)
@@ -289,14 +293,29 @@ Zux is a MINIX port. Minix's design already assumes segmentation:
 ```c
 // In Minix kernel
 struct proc {
-    int p_base;     // Memory base address → maps to bank number in Zux
-    int p_limit;    // Memory limit (size) → always 64K in Zux
-    int p_sp;       // Stack pointer (within 64K bank)
-    ...
-} proc[NR_PROCS];
+  int p_reg[NR_REGS];   /* process' registers */
+  int *p_sp;            /* stack pointer */
+  struct pc_psw p_pcpsw;/* pc and psw as pushed by interrupt */
+  int p_flags;          /* P_SLOT_FREE, SENDING, RECEIVING, etc. */
+  struct mem_map p_map[NR_SEGS];/* memory map */
+  int *p_splimit;       /* lowest legal stack value */
+  int p_pid;            /* process id passed in from MM */
+  ...
+  }
+  
+struct mem_map {
+  vir_clicks mem_vir;   /* virtual address */
+  phys_clicks mem_phys; /* physical address */
+  vir_clicks mem_len;   /* length */
+};
+
+#define NR_SEGS    3    /* # segments per process */
+#define T          0    /* proc[i].mem_map[T] is for text */
+#define D          1    /* proc[i].mem_map[D] is for data */
+#define S          2    /* proc[i].mem_map[S] is for stack */
 ```
 
-When we set `mem_phys = bank_number`, Zux's memory allocation logic just works.
+When we set `p_map[T].mem_phys = bank_number`, Zux's memory allocation logic just works.
 
 ---
 

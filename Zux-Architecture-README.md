@@ -3,7 +3,7 @@
 **Central source of truth for cross-project architecture documentation.**
 
 This repository documents the contracts, design decisions, and constraints shared between three interdependent projects:
-- **Z80Emulator** — Z80 CPU emulator in Java with hardware simulation
+- **Z80Emulator** — Z80 CPU emulator in Java/Swing with hardware simulation
 - **Z88DK** — Cross-compiler targeting Z80, with architecture definitions
 - **Zux** — MINIX 1.x port/adaptation to emulated Z80 environment
 
@@ -33,9 +33,16 @@ Each project should have a symbolic link to this repository:
 ```bash
 # In Z80Emulator root:
 ln -s ../Zux-Architecture docs/architecture
-
-# Same in Z88DK and Zux
 ```
+
+```cmd
+rem In Z80Emulator root:
+mkdir docs
+cd docs
+mklink /D architecture ..\..\Zux-Architecture
+```
+
+Same in Z88DK and Zux.
 
 Then reference these docs in CLAUDE.md with Claude Code.
 
@@ -64,10 +71,10 @@ These are the boundaries between systems:
 | Contract | Location | Last Updated |
 |----------|----------|--------------|
 | Context Switch Protocol (RST 20h, RETI, port-based banking) | `2-CONTRACTS/Z80Emulator-spec.md` | TBD |
-| Memory Banking Model (64K banks, segment+offset) | `4-DESIGN-DECISIONS/memory-banking-model.md` | TBD |
 | I/O Port Protocol (GET_TOT_MEM, PHYS_COPY, SET_BANKS) | `2-CONTRACTS/Z80Emulator-spec.md` | TBD |
 | Zux Interrupt Model | `2-CONTRACTS/Zux-spec.md` | TBD |
 | Z88DK Target Definition | `2-CONTRACTS/Z88DK-spec.md` | TBD |
+| Memory Banking Model (64K banks, segment+offset) | `4-DESIGN-DECISIONS/memory-banking-model.md` | TBD |
 
 ---
 

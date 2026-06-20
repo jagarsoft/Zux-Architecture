@@ -7,13 +7,13 @@
 ## CPU: Z80 Instruction Set
 
 The emulator executes the full Z80 instruction set:
-- **8-bit operations:** A, B, C, D, E, H, L
+- **8-bit operations:** A, B, C, D, E, H, L, F
 - **16-bit operations:** AF, BC, DE, HL, IX, IY, SP, PC
 - **All standard instructions:** LD, ADD, SUB, AND, OR, XOR, BIT, SET, RES, JP, CALL, RET, PUSH, POP, etc.
 - **Block instructions:** LDI, LDD, LDIR, LDDR, CPI, CPD, CPIR, CPDR, INI, IND, INIR, INDR, OUTI, OUTD, OTIR, OTDR
 - **Undocumented instructions:** Supported (XF, YF flags in BIT instruction; SCF/CCF flag effects)
 - **Interrupt modes:** IM 0, IM 1, IM 2
-- **Special instructions:** RETI, RETN, EI, DI, HALT, STOP (if implemented)
+- **Special instructions:** RETI, RETN, EI, DI, HALT
 
 **Validation:** zexall, zexall2 test suites pass
 
@@ -30,7 +30,7 @@ Z80 CPU sees 16-bit address space (0x0000-0xFFFF). Physical memory is segmented.
 ```
 CPU address (16-bit): 0x0000 - 0xFFFF
     ↓
-    Uses: textBank (for code fetch) or dataBank (for data access)
+Uses: textBank (for code fetch) or dataBank (for data access)
     ↓
 Physical address: (bank * 64K) + offset
 ```
@@ -38,8 +38,8 @@ Physical address: (bank * 64K) + offset
 ### Terminology
 
 - **Bank:** One 64K segment of physical memory (addressed by 16-bit bank number: 0..65535)
-- **Text Bank:** Which bank CPU fetches instructions from (code)
-- **Data Bank:** Which bank CPU accesses data from (LD, PUSH, POP, IN, OUT, etc.)
+- **Text Bank:** Which bank CPU fetches instructions from (code). Displacement _d_ of (IX+_d_)/(IY+_d_) fetches here too.
+- **Data Bank:** Which bank CPU accesses data from (LD, PUSH, POP, IN, OUT, etc.). Effective address of (IX+_d_)/(IY+_d_) fetches here.
 - **Offset:** 16-bit address within a bank (what CPU sees)
 
 ### Behavior
@@ -71,7 +71,7 @@ public byte peekData(int addr) {
 - **Zux mode:** Multiple banks of identical size (64K each)
   - Bank registers (textBank, dataBank)
   - Each process gets one bank
-  - Kernel in bank 0
+  - Kernel+MM+FS+Init shares banks 0 and 1, but cominicates via message passing.
 
 ---
 
@@ -92,19 +92,18 @@ Processes communicate banking changes via OUT instructions. The emulator interce
 **Step 1:** User process pre-announces next bank (deferred)
 
 ```asm
-; In Zux user library routine, before RST 20h
-ld      bc, 0x00BB              ; SET_BOTH_BANKS_CMD
+; In Zux user library routine
+ld      bc, 0x007B              ; SET_TEXT_BANKS_CMD
 out     (c), a                  ; any value
-inc     c                        ; SET_BOTH_BANKS_DAT (0x00BC)
-out     (c), textBank_low       ; byte 3
-out     (c), textBank_hi        ; byte 2
-out     (c), dataBank_low       ; byte 1
-out     (c), dataBank_hi        ; byte 0
+inc     c                       ; SET_TEXT_BANKS_DAT (0x007C)
+out     (c), textBank_low       ; byte 1
+out     (c), textBank_hi        ; byte 0
+[Switch deferred]
 rst     0x20
 ```
 
-**Emulator behavior (at RST 20h reception):**
-- Code bank switches to announced textBank immediately
+**Emulator behavior (at RST 20h execution):**
+- Code bank switches to announced textBank (deferred)
 - Data bank remains as current (still user process's bank)
 - Return address is pushed to user bank's stack
 - PC jumps to 0x0020 (kernel code)
@@ -115,19 +114,26 @@ rst     0x20
 
 ```asm
 ; In kernel, after RST 20h
+call save
+;...
+save:
 exx                             ; save all registers temporarily
 pop     hl                      ; pop ret_save
-
+; [return to RST 20h still in user's data bank]
 ld      bc, SET_DATA_BANK_INM_CMD  ; 0x00DB
 out     (c), a                  ; any value
-inc     c                        ; SET_DATA_BANK_INM_DAT (0x00DC)
+inc     c                       ; SET_DATA_BANK_INM_DAT (0x00DC)
 out     (c), 0                  ; bank 0 (kernel) low byte
 out     (c), 0                  ; bank 0 (kernel) high byte
-
+; [now kernel's data bank is switched]
 ld      (ret_save), hl          ; save hl
-; [now can CALL .save to save context in bank 0]
-; [kernel proceeds with syscall handling]
+; [now kernel can access to its own structs]
+; [save user's registers in proc[]]
+ld      hl, (ret_save)
+jp      (hl) ; kernel proceeds with syscall handling
 ```
+
+NOTE: out (c), 0 is a undocumented instruction
 
 **Emulator behavior (at each data bank OUT):**
 - Immediately updates dataBank register
@@ -138,13 +144,15 @@ ld      (ret_save), hl          ; save hl
 
 | Port | Name | Direction | Parameters | Timing | Code Location |
 |------|------|-----------|-----------|--------|---|
+| 0x007B | SET_TEXT_BANK_CMD | OUT | Cmd signal | - | [CODE_SAMPLE: IOManagementUnit.java - SET_TEXT_BANK_CMD] |
+| 0x007C | SET_TEXT_BANK_DAT | OUT | 2 bytes (text_low, text_hi) | Deferred to RST 20h | [CODE_SAMPLE: IOManagementUnit.java - SET_TEXT_BANK_DAT] |
 | 0x00BB | SET_BOTH_BANKS_CMD | OUT | Cmd signal | - | [CODE_SAMPLE: IOManagementUnit.java - SET_BOTH_BANKS_CMD] |
 | 0x00BC | SET_BOTH_BANKS_DAT | OUT | 4 bytes (text_low, text_hi, data_low, data_hi) | Deferred to RETI | [CODE_SAMPLE: IOManagementUnit.java - SET_BOTH_BANKS_DAT] |
 | 0x00DB | SET_DATA_BANK_INM_CMD | OUT | Cmd signal | - | [CODE_SAMPLE: IOManagementUnit.java - SET_DATA_BANK_INM_CMD] |
 | 0x00DC | SET_DATA_BANK_INM_DAT | OUT | 2 bytes (bank_low, bank_hi) | Immediate | [CODE_SAMPLE: IOManagementUnit.java - SET_DATA_BANK_INM_DAT] |
 
 **Deferred vs Immediate:**
-- **Deferred:** Bank change queued, applied when RETI is executed
+- **Deferred:** Bank change queued, applied when RST 20h/RETI is executed
 - **Immediate:** Bank change applied when second byte is written
 
 ---
@@ -157,8 +165,8 @@ RETI (return from interrupt) is special: it's the synchronization point for proc
 
 ```
 1. Before instruction execution:
-   - Check if deferred bank change is queued
-   - If yes: update textBank and dataBank registers
+   - Kernel re-announces next bank (deferred)
+   - Kernel restores all user's process registers
 
 2. Execute RETI:
    - Pop return address from current data bank's stack
@@ -170,7 +178,7 @@ RETI (return from interrupt) is special: it's the synchronization point for proc
 **Code location:** `Z80.java` execute() method, RETI case
 
 ```
-[CODE_SAMPLE: Z80Emulator - Z80.java - RETI instruction handling]
+[CODE_SAMPLE: Z80Emulator - Z80OpCode customRETI = Z80OpCodeInterceptor.createInterceptor() - RETI instruction handling]
 ```
 
 ### Zux Kernel Workflow
@@ -179,7 +187,7 @@ RETI (return from interrupt) is special: it's the synchronization point for proc
 Before RETI:
 - textBank, dataBank set to next process's banks (via SET_BOTH_BANKS)
 - Stack pointer restored to next process's stack (via proc[])
-- All registers restored (via proc[])
+- All registers restored (SP included, via proc[])
 
 At RETI:
 - Emulator: activate queued banks
@@ -210,7 +218,7 @@ Emulator:
 
 Kernel:
   - Execute code at 0x0020 (kernel code, bank 0)
-  - Switch data bank if needed (immediate OUT)
+  - Switch data bank when needed (immediate OUT)
   - Handle syscall
   - Prepare next process
   - Execute RETI
@@ -268,7 +276,11 @@ The beeper toggles on OUT to port 0xFE (Spectrum) or via emulator hypervisor por
 
 ### Keyboard Input
 
-**Status:** Implemented for Spectrum; analog for Zux via terminal emulation
+**Status:** Implemented for Spectrum; analog for Zux via terminal emulation.
+Emulator emits a RST 30h with each key press.
+
+### Clock
+**Status:** Implemented for Spectrum and Zux. IM 1 actived. A RST 38h is emitted every 69888 T-states.
 
 ---
 

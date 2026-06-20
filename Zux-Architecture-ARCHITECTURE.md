@@ -6,43 +6,48 @@ Three independent projects working together:
 
 ```
 ┌─────────────────────────────────────────────────────────┐
-│                      Zux OS (C/ASM)                      │
-│                                                           │
-│  kernel    MM    FS    init                             │
-│  (bank 0) (bank 1) (bank 2+) (bank 3+)                 │
-│                                                           │
-│  Communicates via OUT/IN ports → hypervisor            │
+│                      Zux OS (C/ASM)                     │
+│                                                         │
+│  kernel+MM    FS+Init  RAM disk   User's processes      │
+│  (bank 0)     (bank 2) (bank 3)   (bank 4+)             │
+│                                                         │
+│  Communicates via message passing                       │
+│  Kernel communicates via OUT/IN ports → hypervisor      │
 └─────────────────┬───────────────────────────────────────┘
                   │
                   │ Binary image compiled by Z88DK
                   │ Loaded at startup
                   │
 ┌─────────────────▼───────────────────────────────────────┐
-│              Z80 Emulator (Java/Swing)                   │
-│                                                           │
+│              Z80 Emulator (Java/Swing)                  │
+│                                                         │
 │  Computer (hardware model)                              │
 │  ├─ Z80 CPU (instruction execution)                     │
-│  ├─ Memory (banking: 64K banks × 0x10000)              │
+│  ├─ Memory (banking: 64K banks × 0x10000)               │
 │  ├─ IOManagementUnit (port handler)                     │
 │  └─ ULA (timing, contention)                            │
-│                                                           │
+│                                                         │
 │  Responds to:                                           │
-│  ├─ OUT 0x00DB/0x00DC (SET_DATA_BANK_INM)            │
-│  ├─ OUT 0x00BB/0x00BC (SET_BOTH_BANKS)               │
-│  ├─ RST 20h (syscall entry)                            │
-│  └─ RETI (context switch + bank activation)            │
+│  ├─ OUT 0x007B/0x007C (SET_TEXT_BANK)                   │
+│  ├─ OUT 0x00DB/0x00DC (SET_DATA_BANK_INM)               │
+│  ├─ OUT 0x00BB/0x00BC (SET_BOTH_BANKS)                  │
+│  ├─ OUT 0x00CC        (Output to Terminal)              │
+│  ├─ OUT 0x00E0/0x00E1 (LOGGER)                          │
+│  ├─ OUT 0xFE/etc      (Spectrum's beeper,border & tape) │
+│  ├─ RST 20h           (syscall entry)                   │
+│  └─ RETI              (context switch & bank activation)│
 └─────────────────┬───────────────────────────────────────┘
                   │
                   │ Targets
                   │ (architecture definitions)
                   │
 ┌─────────────────▼───────────────────────────────────────┐
-│            Z88DK Cross-Compiler (C/ASM)                  │
-│                                                           │
+│            Z88DK Cross-Compiler (C/ASM)                 │
+│                                                         │
 │  Codegen respects:                                      │
 │  ├─ 64K memory limit per segment                        │
-│  ├─ Z80 banking model (segment = bank register)        │
-│  ├─ Minix syscall protocol (RST 20h)                   │
+│  ├─ Z80 banking model (segment = bank register)         │
+│  ├─ Minix syscall protocol (RST 20h)                    │
 │  └─ Calling conventions (registers, stack)              │
 └─────────────────────────────────────────────────────────┘
 ```
@@ -58,7 +63,7 @@ Three independent projects working together:
 - Actual address = segment_register * 64K + offset
 - Segment register = "bank number" (0..65535)
 
-**Consequence:** Each process lives in one bank; can't cross bank boundaries. Kernel ensures this.
+**Consequence:** Each process lives in one bank; can't cross bank boundaries. Z80's architecture ensures this.
 
 ---
 
@@ -66,25 +71,27 @@ Three independent projects working together:
 
 ```
 User Process (bank N)
-├─ OUT 0x00BB, text_bank=0, data_bank=0 (pre-announce kernel banks)
-├─ OUT 0x00BC, (send 4 bytes)
+├─ OUT SET_TEXT_BANK_CMD, text_bank=0 (pre-announce kernel text banks)
+├─ OUT SET_TEXT_BANK_DAT, (send 2 bytes)
 ├─ RST 20h                          ← Emulator catches
 └─
    Emulator:
    ├─ Acknowledges RST 20h
    ├─ Code bank activated = 0 (kernel)
    ├─ Data bank STILL = N (user process)
-   ├─ Pushes return address to user bank's stack
+   ├─ RST 20h pushes return address to user bank's stack
    └─ PC = 0x0020 (kernel code)
 
 Kernel code (bank 0, data still bank N)
 ├─ exx (save all registers)
-├─ OUT 0x00DB, 0x00DC, 0, 0  (set data bank to 0 immediately)
-├─ CALL .save (save context in proc[] in bank 0)
+├─ OUT SET_DATA_BANK_INM_CMD  (pre-announce kernel data banks)
+├─ OUT SET_DATA_BANK_INM_DAT  (set data bank to 0 immediately)
+├─ CALL save (save context in proc[] in bank 0)
 ├─ [...handle syscall...]
+├─ [...Kernel picks next process...]
+├─ OUT SET_BOTH_BANKS_CMD, next_text=X, next_data=Y
+├─ OUT SET_BOTH_BANKS_DAT, (send 4 bytes) (Deferred)
 ├─ Restore next process's registers from proc[]
-├─ OUT 0x00BB, next_text=X, next_data=Y
-├─ OUT 0x00BC, (send 4 bytes)
 └─ RETI
 
    Emulator:
@@ -117,13 +124,13 @@ Bank selection: address decoding, not register
 ### Zux (Dynamic Banking)
 
 ```
-Bank 0:   Kernel + MM  (each 32 KB, share 64 KB bank)
-Bank 1:   FS           (32 KB)
-Bank 2:   Init process (32 KB)
+Bank 0:   Kernel + MM  (share 64 KB bank)
+Bank 1:   FS+Init process (share 64 KB bank)
+Bank 2:   Root in RAM disk (64 KB)
 Bank 3+:  User processes (64 KB each)
 
-Bank selection: OUT instruction
-(textBank register, dataBank register, set via IOManagementUnit)
+Bank selection: OUT instruction writes to CMD port, then
+next OUT instructions send DAT (textBank register, dataBank register, set via IOManagementUnit)
 ```
 
 ---
@@ -134,13 +141,17 @@ Bank selection: OUT instruction
 
 | Port | Purpose | Parameters | Timing |
 |------|---------|-----------|--------|
-| 0x00BB (CMD) | Announce both banks | Write any value | Deferred |
+| 0x007B (CMD) | Announce text bank | Write any value | - |
+| 0x007C (DAT) | Send 2 bytes | text_low, text_hi | Deferred |
+| 0x00BB (CMD) | Announce both banks | Write any value | - |
 | 0x00BC (DAT) | Send 4 bytes | text_low, text_hi, data_low, data_hi | Deferred |
-| 0x00DB (CMD) | Announce data bank | Write any value | Immediate |
+| 0x00DB (CMD) | Announce data bank | Write any value | - |
 | 0x00DC (DAT) | Send 2 bytes | bank_low, bank_hi | Immediate |
 
-**Deferred:** Activation happens at next RST 20h or RETI  
-**Immediate:** Activation happens when data byte is written
+**Deferred:** Activation happens after RST 20h or before RETI  
+Thus, RST 20h pushes return in user's stack and RETI pops return from user's stack.
+
+**Immediate:** Activation happens when second data byte is written
 
 ### Syscall Ports (Zux hypervisor)
 
@@ -149,7 +160,7 @@ Bank selection: OUT instruction
 | 0x00EC (CMD) | GET_TOT_MEM command | Write any value | TODO |
 | 0x00ED (DAT) | Return total memory | Read result | TODO |
 | 0x00EE (CMD) | PHYS_COPY command | Write any value | TODO |
-| 0x00EF (DAT) | Copy data (3 words) | src_addr, dst_addr, len | TODO |
+| 0x00EF (DAT) | Copy data (3 long) | src_addr, dst_addr, len | TODO |
 
 ---
 
@@ -212,3 +223,4 @@ This is analogous to a real hardware DMA or PIO: the CPU delegates memory manage
 ---
 
 **Last Updated:** 2026-06-19
+**Maintained By:** jagarsoft2000@gmail.com
